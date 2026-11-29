@@ -519,6 +519,140 @@ def alumno():
 
 
 # ──────────────────────────────────────────────────────────────
+#  USAR LA APP SIN INTERNET (alumno y panel del profesor)
+#  - /sw.js es un archivo que el celular instala la primera vez que abre la app.
+#    Guarda la pagina, las fotos y las tipografias para abrirlas sin conexion.
+#  - Con internet siempre se muestra la version nueva; la guardada se usa solo
+#    si no hay conexion o tarda mas de 4 segundos.
+#  - Los datos (rutinas, pesos, etc.) los guardan alumno.html y profesor.html.
+# ──────────────────────────────────────────────────────────────
+SERVICE_WORKER_JS = r"""
+var PAGINA = "pf-pagina-v1", FOTOS = "pf-fotos-v1", FUENTES = "pf-fuentes-v1";
+var CLAVE = "/alumno.html";
+var LIBRERIAS = "pf-libs-v1";
+var HOSTS_LIBRERIAS = ["cdn.tailwindcss.com", "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com"];
+
+function traerPagina(pedido){
+    return fetch(pedido).then(function(r){
+        if(!r.ok) return {r:r, valida:false};
+        return r.clone().text().then(function(t){
+            // solo se guarda si es de verdad la pagina del alumno (no un cartel de "cargando" o de un wifi publico)
+            if(t.indexOf('id="codigoInput"') === -1) return {r:r, valida:false};
+            return caches.open(PAGINA).then(function(c){ return c.put(CLAVE, r.clone()) })
+                .catch(function(){}).then(function(){ return {r:r, valida:true} });
+        });
+    });
+}
+
+self.addEventListener("install", function(e){
+    e.waitUntil(traerPagina(new Request(CLAVE, {cache:"no-cache"})).catch(function(){})
+        .then(function(){ return self.skipWaiting() }));
+});
+self.addEventListener("activate", function(e){ e.waitUntil(self.clients.claim()) });
+
+function pagina(e){
+    var red = traerPagina(e.request);
+    e.waitUntil(red.catch(function(){}));
+    return caches.open(PAGINA).then(function(c){ return c.match(CLAVE) }).then(function(guardada){
+        if(!guardada) return red.then(function(x){ return x.r });
+        return new Promise(function(listo){
+            var reloj = setTimeout(function(){ listo(guardada) }, 4000);
+            red.then(function(x){ clearTimeout(reloj); listo(x.valida ? x.r : guardada) },
+                     function(){ clearTimeout(reloj); listo(guardada) });
+        });
+    });
+}
+
+function primeroGuardado(e, nombre){
+    return caches.open(nombre).then(function(c){
+        return c.match(e.request.url).then(function(g){
+            return g || fetch(e.request).then(function(r){
+                if(r.ok || r.type === "opaque") c.put(e.request.url, r.clone()).catch(function(){});
+                return r;
+            });
+        });
+    });
+}
+
+function primeroRed(e, nombre){
+    return caches.open(nombre).then(function(c){
+        return fetch(e.request).then(function(r){
+            if(r.ok || r.type === "opaque") c.put(e.request.url, r.clone()).catch(function(){});
+            return r;
+        }).catch(function(error){
+            return c.match(e.request.url).then(function(g){
+                return g || c.match(e.request.url, {ignoreSearch: nombre === FOTOS});
+            }).then(function(g){ if(g) return g; throw error });
+        });
+    });
+}
+
+// Panel del profesor: con internet siempre lo nuevo. La copia guardada se usa solo sin conexion.
+function panel(e){
+    var red = fetch(e.request).then(function(r){
+        if(!r.ok) return r;
+        return r.clone().text().then(function(t){
+            if(t.indexOf('id="pf-head-right"') === -1) return r;   // es la pantalla de ingreso: no se guarda
+            return caches.open(PAGINA).then(function(c){ return c.put("/", r.clone()) })
+                .catch(function(){}).then(function(){ return r });
+        });
+    });
+    e.waitUntil(red.catch(function(){}));
+    return caches.open(PAGINA).then(function(c){ return c.match("/") }).then(function(guardada){
+        if(!guardada) return red;
+        return new Promise(function(listo){
+            var reloj = setTimeout(function(){ listo(guardada) }, 15000);
+            red.then(function(r){ clearTimeout(reloj); listo(r.ok ? r : guardada) },
+                     function(){ clearTimeout(reloj); listo(guardada) });
+        });
+    });
+}
+
+// Librerias externas: se usa la copia guardada al instante y se actualiza por detras
+function libreria(e){
+    return caches.open(LIBRERIAS).then(function(c){
+        return c.match(e.request.url).then(function(g){
+            var red = fetch(e.request).then(function(r){
+                if(r.ok || r.type === "opaque") c.put(e.request.url, r.clone()).catch(function(){});
+                return r;
+            });
+            if(g){ e.waitUntil(red.catch(function(){})); return g }
+            return red;
+        });
+    });
+}
+
+self.addEventListener("fetch", function(e){
+    if(e.request.method !== "GET") return;
+    var u = new URL(e.request.url);
+    if(u.origin === self.location.origin){
+        if(u.pathname === "/alumno" || u.pathname === "/alumno.html"){
+            e.respondWith(pagina(e));
+        } else if(e.request.mode === "navigate" && (u.pathname === "/" || u.pathname === "/profesor.html")){
+            e.respondWith(panel(e));
+        } else if(u.pathname.indexOf("/img/") === 0){
+            e.respondWith(u.searchParams.get("v") ? primeroGuardado(e, FOTOS) : primeroRed(e, FOTOS));
+        }
+    } else if(HOSTS_LIBRERIAS.indexOf(u.hostname) !== -1){
+        e.respondWith(libreria(e));
+    } else if(u.hostname === "fonts.gstatic.com"){
+        e.respondWith(primeroGuardado(e, FUENTES));
+    } else if(u.hostname === "fonts.googleapis.com"){
+        e.respondWith(primeroRed(e, FUENTES));
+    }
+});
+"""
+
+
+@app.route("/sw.js")
+def service_worker():
+    resp = make_response(SERVICE_WORKER_JS)
+    resp.headers["Content-Type"] = "application/javascript; charset=utf-8"
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+# ──────────────────────────────────────────────────────────────
 #  API - AUTENTICACION
 # ──────────────────────────────────────────────────────────────
 

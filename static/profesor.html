@@ -4,6 +4,160 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>PONETE FIT | Entrenamientos</title>
+<script id="pf-sin-internet">
+/* ===== PANEL DEL PROFESOR SIN INTERNET =====
+   - Lo que se abre con internet (alumnos, rutinas, videoteca, fichas...) queda guardado en el teléfono.
+   - Sin internet se muestra lo guardado. Los cambios (compartir, borrar, guardar) necesitan internet.
+   - Al cerrar sesión, o si entra otra cuenta, se borra lo guardado.
+   - La página la guarda el archivo /sw.js, que lo entrega app.py. */
+(function(){
+    if(!window.fetch) return;
+    var fetchOriginal = window.fetch.bind(window);
+    var DATOS = "pf-profe-datos-v1", CUENTA = "pf-profe-cuenta", ESPERA = 15000;
+    var usandoGuardado = false, relojAviso = null;
+
+    if("serviceWorker" in navigator && location.protocol!=="file:"){
+        navigator.serviceWorker.register("/sw.js", {scope:"/"}).catch(function(){});
+    }
+
+    /* El repositorio no se toca: la app ya guarda su propia copia en el teléfono */
+    function esDato(u){
+        return typeof u==="string" && u.indexOf("/api/")===0 && u.indexOf("/api/repositorio")!==0 && u.indexOf("/notificaciones/")===-1;
+    }
+    function clave(u){ return u.indexOf("/api/rutinas/alumno/")===0 ? u.toLowerCase() : u }
+    async function borrarTodo(){
+        try{
+            localStorage.removeItem(CUENTA);
+            await caches.delete(DATOS);
+            var p = await caches.open("pf-pagina-v1"); await p.delete("/");
+        }catch(e){}
+    }
+    async function buscar(u){
+        try{
+            var r = await (await caches.open(DATOS)).match(clave(u));
+            if(!r) return null;
+            return new Response(await r.text(), {status:200, headers:{"Content-Type":"application/json","X-PF-Guardado":"1"}});
+        }catch(e){ return null }
+    }
+    async function olvidar(u){ try{ await (await caches.open(DATOS)).delete(clave(u)) }catch(e){} }
+    async function guardar(u, r){
+        try{
+            var texto = await r.clone().text(), d = JSON.parse(texto);
+            if(d && d.ok===false) return;
+            if(u==="/api/auth/sesion"){
+                if(!d.autenticado){ await borrarTodo(); return }
+                var quien = JSON.stringify(d.cuenta && (d.cuenta.account_id || d.cuenta.email || d.cuenta));
+                var antes = localStorage.getItem(CUENTA);
+                if(antes && antes!==quien) await borrarTodo();
+                localStorage.setItem(CUENTA, quien);
+            }
+            await (await caches.open(DATOS)).put(clave(u), new Response(texto, {headers:{"Content-Type":"application/json"}}));
+        }catch(e){}
+    }
+
+    async function pedir(u, init){
+        var guardado = await buscar(u);
+        function usar(){ usandoGuardado = true; pintarAviso(); return guardado }
+        if(guardado && !navigator.onLine) return usar();
+        var red = fetchOriginal(u, init).then(async function(r){
+            if(r.ok){ await guardar(u, r); usandoGuardado = false; pintarAviso() }
+            else if(r.status===404) await olvidar(u);
+            return r;
+        });
+        if(!guardado) return red;
+        return new Promise(function(listo){
+            var hecho = false;
+            function fin(x){ if(hecho) return; hecho = true; clearTimeout(reloj); listo(x()) }
+            var reloj = setTimeout(function(){ fin(usar) }, ESPERA);
+            red.then(function(r){ fin(r.status>=500 ? usar : function(){ return r }) }, function(){ fin(usar) });
+        });
+    }
+
+    /* Después de compartir una rutina, queda guardada sin tener que abrirla */
+    async function guardarNueva(respuesta, init){
+        try{
+            var d = await respuesta.json(), alumno = JSON.parse(init.body).alumno;
+            if(!d.ok) return;
+            setTimeout(function(){
+                if(d.codigo) window.fetch("/api/rutina/"+encodeURIComponent(d.codigo)).catch(function(){});
+                if(alumno){
+                    window.fetch("/api/rutinas/alumno/"+encodeURIComponent(alumno)).catch(function(){});
+                    window.fetch("/api/alumnos").catch(function(){});
+                }
+            }, 4000);
+        }catch(e){}
+    }
+
+    window.fetch = function(input, init){
+        var metodo = ((init && init.method) || "GET").toUpperCase();
+        if(input==="/api/auth/logout") return borrarTodo().then(function(){ return fetchOriginal(input, init) });
+        if(typeof input!=="string" || input.indexOf("/api/")!==0) return fetchOriginal(input, init);
+        if(metodo==="GET") return esDato(input) ? pedir(input, init) : fetchOriginal(input, init);
+        if(!navigator.onLine && input.indexOf("/notificaciones/")===-1) avisoCambio();
+        return fetchOriginal(input, init).then(function(r){
+            if(r.ok && metodo==="DELETE") olvidar(input);
+            if(r.ok && input==="/api/rutina/compartir") guardarNueva(r.clone(), init);
+            return r;
+        });
+    };
+
+    /* ---- cartel de estado ---- */
+    function pintarAviso(texto){
+        if(!document.body) return;
+        var a = document.getElementById("pf-aviso-red");
+        if(!a){
+            a = document.createElement("div"); a.id = "pf-aviso-red"; a.setAttribute("role","status");
+            a.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:calc(96px + env(safe-area-inset-bottom));z-index:2147483000;max-width:92vw;width:max-content;padding:9px 16px;border-radius:999px;background:#FFC233;color:#141414;font:700 13px/1.35 system-ui,sans-serif;text-align:center;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,.45)";
+            document.body.appendChild(a);
+        }
+        var sin = !navigator.onLine || usandoGuardado;
+        a.style.display = (texto || sin) ? "block" : "none";
+        a.textContent = texto || "📴 Sin conexión · estás viendo lo guardado";
+    }
+    function avisoCambio(){
+        clearTimeout(relojAviso);
+        pintarAviso("📴 Sin internet: este cambio no se guardó. Repetilo con wifi.");
+        relojAviso = setTimeout(function(){ relojAviso = null; pintarAviso() }, 6000);
+    }
+
+    /* ---- guardar la página, librerías, tipografías y lo principal ---- */
+    async function guardarArchivos(){
+        if(!window.caches || !navigator.onLine || !localStorage.getItem(CUENTA)) return;
+        try{
+            var r = await fetchOriginal("/", {cache:"no-cache"});
+            if(r.ok && (await r.clone().text()).indexOf('id="pf-head-right"')>-1)
+                await (await caches.open("pf-pagina-v1")).put("/", r);
+        }catch(e){}
+        try{
+            var libs = await caches.open("pf-libs-v1");
+            var s = Array.prototype.map.call(document.querySelectorAll('script[src^="https://"]'), function(e){ return e.src });
+            for(var i=0;i<s.length;i++){
+                if(await libs.match(s[i])) continue;
+                try{ await libs.put(s[i], await fetchOriginal(s[i], {mode:"no-cors"})) }catch(e){}
+            }
+            var fuentes = await caches.open("pf-fuentes-v1");
+            var f = Array.prototype.map.call(document.querySelectorAll('link[rel="stylesheet"][href^="https://fonts.googleapis.com"]'), function(e){ return e.href });
+            performance.getEntriesByType("resource").forEach(function(e){ if(e.name.indexOf("https://fonts.gstatic.com/")===0) f.push(e.name) });
+            for(var j=0;j<f.length;j++){
+                if(await fuentes.match(f[j])) continue;
+                try{ var x = await fetchOriginal(f[j]); if(x.ok) await fuentes.put(f[j], x) }catch(e){}
+            }
+        }catch(e){}
+        ["/api/videoteca","/api/alumnos","/api/alumnos_perfil"].forEach(function(u){
+            buscar(u).then(function(g){ if(!g) window.fetch(u).catch(function(){}) });
+        });
+    }
+
+    window.addEventListener("online", function(){ usandoGuardado = false; pintarAviso(); guardarArchivos() });
+    window.addEventListener("offline", function(){ pintarAviso() });
+    window.addEventListener("load", function(){
+        pintarAviso();
+        try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist() }catch(e){}
+        setTimeout(guardarArchivos, 3000);
+    });
+})();
+</script>
+
     <!-- ─── GUARD DE SESION: si no hay login valido, redirige a /login antes de pintar nada ─── -->
     <style>
         html.pf-verificando-sesion body > *:not(#pf-boot-loader) { visibility: hidden; }
